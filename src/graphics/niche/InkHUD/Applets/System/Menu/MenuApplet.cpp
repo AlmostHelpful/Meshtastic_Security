@@ -27,6 +27,11 @@
 #include "mesh/generated/meshtastic/deviceonly.pb.h"
 #include "modules/GeofenceModule.h"
 #include "modules/WaypointModule.h"
+#if MESHTASTIC_CHANNEL_NOTIFY
+#include "modules/ChannelNotify.h"
+#include "modules/ExternalNotificationModule.h"
+#include <algorithm>
+#endif
 #include <RadioLibInterface.h>
 #include <target_specific.h>
 #if defined(HAS_SDCARD) && !defined(SDCARD_USE_SOFT_SPI) && !defined(HAS_SD_MMC)
@@ -46,6 +51,14 @@ using namespace NicheGraphics;
 // External Notification settings only make sense with a buzzer pin or I2S audio output
 #if defined(PIN_BUZZER) || defined(HAS_I2S) || defined(HAS_I2S_SPEAKER_NRF52)
 #define INKHUD_HAS_AUDIO_OUTPUT 1
+#endif
+
+// Tune and audio file choices need the I2S speaker; audio files also need the SD card
+#if MESHTASTIC_CHANNEL_NOTIFY && defined(HAS_I2S)
+#define INKHUD_NOTIFY_SOUND 1
+#if CHANNEL_NOTIFY_SD_FILES && defined(INKHUD_SYSTEM_INFO_SD)
+#define INKHUD_NOTIFY_SD_FILES 1
+#endif
 #endif
 
 static constexpr uint8_t MENU_TIMEOUT_SEC = 60; // How many seconds before menu auto-closes
@@ -232,6 +245,15 @@ void InkHUD::MenuApplet::onForeground()
         inkhud->forceRegionMenu = false; // consume one-shot flag
         showPage(MenuPage::REGION);
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+    } else if (pendingChannelNotify) {
+
+        pendingChannelNotify = false; // consume one-shot flag
+        cursor = 0;
+        cursorShown = false;
+        showPage(MenuPage::CHANNEL_NOTIFY);
+#endif
+
     } else {
         showPage(MenuPage::ROOT);
     }
@@ -267,6 +289,11 @@ void InkHUD::MenuApplet::onBackground()
     // Discard any data we generated while selecting a canned message
     // Frees heap mem
     freeCannedMessageResources();
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+    notifyFileNames.clear();
+    notifyFileNames.shrink_to_fit();
+#endif
 
     // If device has a backlight which isn't controlled by aux button:
     // Item in options submenu allows keeping backlight on after menu is closed
@@ -480,10 +507,100 @@ static void applyTimezone(const char *tz)
     service->reloadConfig(SEGMENT_CONFIG);
 }
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+static uint8_t notifySlot(uint8_t channel)
+{
+    return ChannelNotify::slotForChannel(channel, channels.getPrimaryIndex());
+}
+
+static std::string notifyChannelTitle(uint8_t channel)
+{
+    if (channel >= MAX_NUM_CHANNELS)
+        return "Channel " + std::to_string(channel);
+
+    return channels.isDefaultChannel(channel) ? std::string("Public") : std::string(channels.getName(channel));
+}
+
+#ifdef INKHUD_NOTIFY_SOUND
+// Shorten to at most maxBytes, without cutting a UTF-8 sequence in half
+static std::string notifyShorten(const std::string &text, size_t maxBytes)
+{
+    if (text.size() <= maxBytes)
+        return text;
+
+    size_t cut = maxBytes > 2 ? maxBytes - 2 : 0;
+    while (cut > 0 && (static_cast<uint8_t>(text[cut]) & 0xC0) == 0x80)
+        cut--;
+    return text.substr(0, cut) + "..";
+}
+
+static std::string notifySoundSummary(const ChannelNotify::Profile &p)
+{
+    switch (p.soundKind) {
+    case ChannelNotify::SOUND_TUNE:
+        return ChannelNotify::tuneName(p.tune);
+    case ChannelNotify::SOUND_FILE:
+        return notifyShorten(std::string(p.file, strnlen(p.file, sizeof(p.file))), 14);
+    default:
+        return ChannelNotify::soundKindName(p.soundKind);
+    }
+}
+#endif
+
+#ifdef INKHUD_NOTIFY_SD_FILES
+static bool notifySdCardPresent()
+{
+    concurrency::LockGuard guard(spiLock);
+    return SD.cardType() != CARD_NONE;
+}
+
+// Audio files in the SD card's /Audio folder, sorted by name
+static bool notifyScanAudioFiles(std::vector<std::string> &names)
+{
+    constexpr size_t MAX_FILES = 48;    // Eight list pages
+    constexpr size_t MAX_ENTRIES = 256; // Bounds the time spent walking a very large folder
+
+    names.clear();
+
+    concurrency::LockGuard guard(spiLock);
+    if (SD.cardType() == CARD_NONE)
+        return false;
+    if (!ChannelNotify::ensureAudioDirectoryLocked())
+        return false;
+
+    File dir = SD.open(ChannelNotify::AUDIO_DIR);
+    if (!dir || !dir.isDirectory()) {
+        LOG_WARN("Cannot open SD audio directory %s", ChannelNotify::AUDIO_DIR);
+        return false;
+    }
+
+    size_t seen = 0;
+    File entry = dir.openNextFile();
+    while (entry && seen++ < MAX_ENTRIES && names.size() < MAX_FILES) {
+        if (!entry.isDirectory() && ChannelNotify::isValidAudioFileName(entry.name()))
+            names.emplace_back(entry.name());
+        entry.close();
+        entry = dir.openNextFile();
+    }
+    entry.close();
+    dir.close();
+
+    std::sort(names.begin(), names.end());
+    return true;
+}
+#endif
+#endif
+
 // Perform action for a menu item, then change page
 // Behaviors for MenuActions are defined here
 void InkHUD::MenuApplet::execute(MenuItem item)
 {
+#if MESHTASTIC_CHANNEL_NOTIFY
+    // A status line lasts until the next action
+    if (item.action != MenuAction::CHANNEL_NOTIFY_TEST)
+        notifyStatus.clear();
+#endif
+
     // Perform an action
     // ------------------
     switch (item.action) {
@@ -496,6 +613,11 @@ void InkHUD::MenuApplet::execute(MenuItem item)
             // cursor - 1 because index 0 is "Back"
             selectedChannelIndex = cursor - 1;
         }
+#if MESHTASTIC_CHANNEL_NOTIFY
+        else if (currentPage == MenuPage::NODE_CONFIG_CHANNEL_DETAIL && item.nextPage == MenuPage::CHANNEL_NOTIFY) {
+            notifyFromList = false;
+        }
+#endif
         break;
 
     case NEXT_TILE:
@@ -1259,6 +1381,25 @@ void InkHUD::MenuApplet::execute(MenuItem item)
         break;
     }
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+    case CHANNEL_NOTIFY_TOGGLE_MUTE:
+    case CHANNEL_NOTIFY_CYCLE_VOLUME:
+    case CHANNEL_NOTIFY_CYCLE_REPEAT:
+    case CHANNEL_NOTIFY_CYCLE_VIB_PATTERN:
+    case CHANNEL_NOTIFY_CYCLE_VIB_STRENGTH:
+    case CHANNEL_NOTIFY_CYCLE_BLINK:
+    case CHANNEL_NOTIFY_CYCLE_AUDIO_BACKEND:
+    case CHANNEL_NOTIFY_SET_SOUND_DEFAULT:
+    case CHANNEL_NOTIFY_SET_SOUND_SILENT:
+    case CHANNEL_NOTIFY_PICK_TUNE:
+    case CHANNEL_NOTIFY_PICK_FILE:
+    case CHANNEL_NOTIFY_NEXT_LIST_PAGE:
+    case CHANNEL_NOTIFY_TEST:
+    case CHANNEL_NOTIFY_RESET:
+        executeChannelNotify(item);
+        break;
+#endif
+
     default:
         LOG_WARN("Action not implemented");
     }
@@ -1960,6 +2101,10 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
                 MenuItem(nodeConfigLabels.back().c_str(), MenuAction::NO_ACTION, MenuPage::NODE_CONFIG_CHANNEL_PRECISION));
         }
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+        items.push_back(MenuItem("Notifications...", MenuPage::CHANNEL_NOTIFY));
+#endif
+
         items.push_back(MenuItem("Exit", MenuPage::EXIT));
         break;
     }
@@ -2088,6 +2233,30 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
         items.push_back(MenuItem("Wipe All Messages", MenuAction::WIPE_MESSAGES_ALL, MenuPage::EXIT));
         items.push_back(MenuItem("Exit", MenuPage::EXIT));
         break;
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+    case CHANNEL_NOTIFY:
+        populateChannelNotifyPage();
+        break;
+
+#ifdef INKHUD_NOTIFY_SOUND
+    case CHANNEL_NOTIFY_SOUND:
+        populateChannelNotifySoundPage();
+        break;
+
+    case CHANNEL_NOTIFY_TUNE:
+    case CHANNEL_NOTIFY_FILE:
+        if (page != currentPage) {
+            notifyListPage = 0;
+#ifdef INKHUD_NOTIFY_SD_FILES
+            if (page == CHANNEL_NOTIFY_FILE)
+                notifyAudioScanFailed = !notifyScanAudioFiles(notifyFileNames);
+#endif
+        }
+        populateChannelNotifyListPage(page == CHANNEL_NOTIFY_FILE);
+        break;
+#endif
+#endif
 
     // Exit
     case EXIT:
@@ -3012,4 +3181,252 @@ void InkHUD::MenuApplet::freeCannedMessageResources()
     cm.messageItems.clear();
     cm.recipientItems.clear();
 }
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+// Open the menu on one channel's notification settings. Back or Exit then returns to the caller.
+void InkHUD::MenuApplet::openChannelNotify(uint8_t channel)
+{
+    selectedChannelIndex = channel;
+    notifyFromList = true;
+    notifyStatus.clear();
+
+    if (isForeground()) {
+        cursor = 0;
+        cursorShown = false;
+        showPage(MenuPage::CHANNEL_NOTIFY);
+        requestUpdate(Drivers::EInk::UpdateTypes::FAST);
+    } else {
+        pendingChannelNotify = true;
+        inkhud->openMenu();
+    }
+}
+
+// Apply one action of the notification pages, then the caller shows the next page
+void InkHUD::MenuApplet::executeChannelNotify(const MenuItem &item)
+{
+    // Not part of the per-channel profile
+    if (item.action == CHANNEL_NOTIFY_TOGGLE_MUTE) {
+        meshtastic_Channel &ch = channels.getByIndex(selectedChannelIndex);
+        ch.settings.has_module_settings = true;
+        ch.settings.module_settings.is_muted = !ch.settings.module_settings.is_muted;
+        nodeDB->saveToDisk(SEGMENT_CHANNELS);
+        return;
+    }
+
+    if (item.action == CHANNEL_NOTIFY_CYCLE_AUDIO_BACKEND) {
+        ChannelNotify::setAudioBackend((ChannelNotify::audioBackend() + 1) % ChannelNotify::AUDIO_BACKEND_COUNT);
+        ChannelNotify::saveIfDirty();
+        return;
+    }
+
+    if (item.action == CHANNEL_NOTIFY_NEXT_LIST_PAGE) {
+        notifyListPage++; // Wraps once the list is rebuilt
+        return;
+    }
+
+    const uint8_t slot = notifySlot(selectedChannelIndex);
+    ChannelNotify::Profile p = ChannelNotify::get(slot);
+    bool preview = false;
+
+    switch (item.action) {
+    case CHANNEL_NOTIFY_CYCLE_VOLUME:
+        p.volume = (p.volume + 1) % ChannelNotify::VOLUME_COUNT;
+        preview = true;
+        break;
+
+    case CHANNEL_NOTIFY_CYCLE_REPEAT:
+        p.repeat = (p.repeat + 1) % ChannelNotify::REPEAT_COUNT;
+        break;
+
+    case CHANNEL_NOTIFY_CYCLE_VIB_PATTERN:
+        p.vibPattern = (p.vibPattern + 1) % ChannelNotify::VIB_PATTERN_COUNT;
+        preview = true;
+        break;
+
+    case CHANNEL_NOTIFY_CYCLE_VIB_STRENGTH:
+        p.vibStrength = (p.vibStrength + 1) % ChannelNotify::STRENGTH_COUNT;
+        preview = true;
+        break;
+
+    case CHANNEL_NOTIFY_CYCLE_BLINK:
+        p.blinkPattern = (p.blinkPattern + 1) % ChannelNotify::BLINK_PATTERN_COUNT;
+        preview = true;
+        break;
+
+    case CHANNEL_NOTIFY_SET_SOUND_DEFAULT:
+    case CHANNEL_NOTIFY_SET_SOUND_SILENT:
+        p.soundKind = item.action == CHANNEL_NOTIFY_SET_SOUND_SILENT ? ChannelNotify::SOUND_SILENT : ChannelNotify::SOUND_DEFAULT;
+        p.tune = 0;
+        memset(p.file, 0, sizeof(p.file));
+        preview = true;
+        break;
+
+    case CHANNEL_NOTIFY_PICK_TUNE: {
+        const size_t index = (size_t)notifyListPage * NOTIFY_LIST_ROWS + cursor - 1; // The page's first row follows "Back"
+        if (index >= ChannelNotify::TUNE_COUNT)
+            return;
+        p.soundKind = ChannelNotify::SOUND_TUNE;
+        p.tune = index;
+        memset(p.file, 0, sizeof(p.file));
+        preview = true;
+        break;
+    }
+
+    case CHANNEL_NOTIFY_PICK_FILE: {
+        const size_t index = (size_t)notifyListPage * NOTIFY_LIST_ROWS + cursor - 1;
+        if (index >= notifyFileNames.size() || !ChannelNotify::isValidAudioFileName(notifyFileNames[index].c_str()))
+            return;
+        p.soundKind = ChannelNotify::SOUND_FILE;
+        p.tune = 0;
+        memset(p.file, 0, sizeof(p.file));
+        strncpy(p.file, notifyFileNames[index].c_str(), sizeof(p.file) - 1);
+        preview = true;
+        break;
+    }
+
+    case CHANNEL_NOTIFY_TEST:
+        notifyStatus.clear();
+        if (!externalNotificationModule || !externalNotificationModule->previewProfile(p))
+            notifyStatus = externalNotificationModule && moduleConfig.external_notification.enabled ? "Nothing to play"
+                                                                                                    : "Ext. notif. is off";
+        return;
+
+    case CHANNEL_NOTIFY_RESET:
+        p = ChannelNotify::Profile{};
+        break;
+
+    default:
+        return;
+    }
+
+    ChannelNotify::sanitize(p);
+    ChannelNotify::set(slot, p);
+    ChannelNotify::saveIfDirty();
+
+    if (preview && externalNotificationModule)
+        externalNotificationModule->previewProfile(p);
+}
+
+void InkHUD::MenuApplet::populateChannelNotifyPage()
+{
+    notifyFileNames.clear();
+    notifyFileNames.shrink_to_fit();
+
+    previousPage = notifyFromList ? MenuPage::EXIT : MenuPage::NODE_CONFIG_CHANNEL_DETAIL;
+    items.push_back(MenuItem("Back", previousPage));
+    items.push_back(MenuItem::Header(parse(notifyChannelTitle(selectedChannelIndex)).c_str()));
+    if (!notifyStatus.empty())
+        items.push_back(MenuItem::Header(notifyStatus.c_str()));
+
+    const meshtastic_Channel &ch = channels.getByIndex(selectedChannelIndex);
+    channelNotifyMuted = ch.settings.has_module_settings && ch.settings.module_settings.is_muted;
+    items.push_back(
+        MenuItem("Mute alerts", MenuAction::CHANNEL_NOTIFY_TOGGLE_MUTE, MenuPage::CHANNEL_NOTIFY, &channelNotifyMuted));
+
+    const ChannelNotify::Profile p = ChannelNotify::get(notifySlot(selectedChannelIndex));
+
+    // Rows that cycle through their choices on each tap, and stay on this page
+    auto addCycle = [this](const char *prefix, const char *value, MenuAction action) {
+        items.push_back(MenuItem((std::string(prefix) + value).c_str(), action, MenuPage::CHANNEL_NOTIFY));
+    };
+
+#ifdef INKHUD_NOTIFY_SOUND
+    items.push_back(MenuItem(("Sound: " + parse(notifySoundSummary(p))).c_str(), MenuPage::CHANNEL_NOTIFY_SOUND));
+    if (p.soundKind != ChannelNotify::SOUND_SILENT)
+        addCycle("Volume: ", ChannelNotify::volumeName(p.volume), MenuAction::CHANNEL_NOTIFY_CYCLE_VOLUME);
+#endif
+
+#if CHANNEL_NOTIFY_HAS_VIBRATION
+    addCycle("Vibration: ", ChannelNotify::vibPatternName(p.vibPattern), MenuAction::CHANNEL_NOTIFY_CYCLE_VIB_PATTERN);
+    // A strength only applies to a preset pattern, not to the stock "Default" one
+    if (p.vibPattern >= ChannelNotify::VIB_SHORT && p.vibPattern <= ChannelNotify::VIB_RAPID && CHANNEL_NOTIFY_HAS_VIB_STRENGTH())
+        addCycle("Vib. strength: ", ChannelNotify::vibStrengthName(p.vibStrength), MenuAction::CHANNEL_NOTIFY_CYCLE_VIB_STRENGTH);
+#endif
+
+#if CHANNEL_NOTIFY_HAS_BLINK
+    addCycle("Blink: ", ChannelNotify::blinkPatternName(p.blinkPattern), MenuAction::CHANNEL_NOTIFY_CYCLE_BLINK);
+#endif
+
+    addCycle("Repeat: ", ChannelNotify::repeatName(p.repeat), MenuAction::CHANNEL_NOTIFY_CYCLE_REPEAT);
+    items.push_back(MenuItem("Test", MenuAction::CHANNEL_NOTIFY_TEST, MenuPage::CHANNEL_NOTIFY));
+    items.push_back(MenuItem("Reset to default", MenuAction::CHANNEL_NOTIFY_RESET, MenuPage::CHANNEL_NOTIFY));
+    items.push_back(MenuItem("Exit", MenuPage::EXIT));
+}
+
+#ifdef INKHUD_NOTIFY_SOUND
+void InkHUD::MenuApplet::populateChannelNotifySoundPage()
+{
+    notifyFileNames.clear();
+    notifyFileNames.shrink_to_fit();
+
+    previousPage = MenuPage::CHANNEL_NOTIFY;
+    items.push_back(MenuItem("Back", previousPage));
+
+    const ChannelNotify::Profile p = ChannelNotify::get(notifySlot(selectedChannelIndex));
+
+    notifyChecked[0] = p.soundKind == ChannelNotify::SOUND_DEFAULT;
+    notifyChecked[1] = p.soundKind == ChannelNotify::SOUND_SILENT;
+    items.push_back(
+        MenuItem("Default", MenuAction::CHANNEL_NOTIFY_SET_SOUND_DEFAULT, MenuPage::CHANNEL_NOTIFY_SOUND, &notifyChecked[0]));
+    items.push_back(
+        MenuItem("Silent", MenuAction::CHANNEL_NOTIFY_SET_SOUND_SILENT, MenuPage::CHANNEL_NOTIFY_SOUND, &notifyChecked[1]));
+    items.push_back(MenuItem("Built-in tunes", MenuPage::CHANNEL_NOTIFY_TUNE));
+#ifdef INKHUD_NOTIFY_SD_FILES
+    if (notifySdCardPresent())
+        items.push_back(MenuItem("SD card files", MenuPage::CHANNEL_NOTIFY_FILE));
+#endif
+
+    // The same for every channel, so kept apart from the choices above
+    items.push_back(MenuItem::Header("All channels"));
+    items.push_back(MenuItem((std::string("Audio: ") + ChannelNotify::audioBackendName(ChannelNotify::audioBackend())).c_str(),
+                             MenuAction::CHANNEL_NOTIFY_CYCLE_AUDIO_BACKEND, MenuPage::CHANNEL_NOTIFY_SOUND));
+    items.push_back(MenuItem("Exit", MenuPage::EXIT));
+}
+
+// One page of NOTIFY_LIST_ROWS built-in tunes or SD card files
+void InkHUD::MenuApplet::populateChannelNotifyListPage(bool files)
+{
+    const MenuPage self = files ? MenuPage::CHANNEL_NOTIFY_FILE : MenuPage::CHANNEL_NOTIFY_TUNE;
+
+    previousPage = MenuPage::CHANNEL_NOTIFY_SOUND;
+    items.push_back(MenuItem("Back", previousPage));
+
+    const ChannelNotify::Profile p = ChannelNotify::get(notifySlot(selectedChannelIndex));
+
+    const size_t total = files ? notifyFileNames.size() : ChannelNotify::TUNE_COUNT;
+    const size_t pageCount = (total + NOTIFY_LIST_ROWS - 1) / NOTIFY_LIST_ROWS;
+    if (notifyListPage >= pageCount)
+        notifyListPage = 0;
+
+    if (total == 0)
+        items.push_back(
+            MenuItem::Header(files && notifyAudioScanFailed ? "SD audio folder unavailable" : "Add .wav/.mp3 to /Audio"));
+
+    for (uint8_t row = 0; row < NOTIFY_LIST_ROWS; row++) {
+        const size_t index = (size_t)notifyListPage * NOTIFY_LIST_ROWS + row;
+        if (index >= total)
+            break;
+
+        std::string label;
+        if (files) {
+            label = parse(notifyShorten(notifyFileNames[index], 24));
+            notifyChecked[row] =
+                p.soundKind == ChannelNotify::SOUND_FILE && strncmp(p.file, notifyFileNames[index].c_str(), sizeof(p.file)) == 0;
+        } else {
+            label = ChannelNotify::tuneName(index);
+            notifyChecked[row] = p.soundKind == ChannelNotify::SOUND_TUNE && p.tune == index;
+        }
+        items.push_back(MenuItem(label.c_str(),
+                                 files ? MenuAction::CHANNEL_NOTIFY_PICK_FILE : MenuAction::CHANNEL_NOTIFY_PICK_TUNE, self,
+                                 &notifyChecked[row]));
+    }
+
+    if (pageCount > 1) {
+        const std::string more = "More (" + std::to_string(notifyListPage + 1) + "/" + std::to_string(pageCount) + ")";
+        items.push_back(MenuItem(more.c_str(), MenuAction::CHANNEL_NOTIFY_NEXT_LIST_PAGE, self));
+    }
+    items.push_back(MenuItem("Exit", MenuPage::EXIT));
+}
+#endif
+#endif
 #endif // MESHTASTIC_INCLUDE_INKHUD

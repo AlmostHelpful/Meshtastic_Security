@@ -16,6 +16,10 @@
 #include "./SystemApplet.h"
 #include "graphics/niche/Utils/FlashData.h"
 
+#ifdef INKHUD_NAV_BAR
+#include "./Applets/System/NavBar/NavBarApplet.h"
+#endif
+
 using namespace NicheGraphics;
 
 namespace
@@ -382,6 +386,14 @@ void InkHUD::Events::onTouchTap(uint16_t x, uint16_t y, bool longPress)
             return;
         }
     }
+
+#ifdef INKHUD_NAV_BAR
+    if (static_cast<NavBarApplet *>(inkhud->getSystemApplet("NavBar"))->onTouchPoint(x, y, longPress)) {
+        noteInkHUDUserInteraction();
+        playChirp();
+        return;
+    }
+#endif
 
     // In split layouts, tapping a different tile changes focus.
     // Consume this tap so selection does not also trigger button fallback behavior.

@@ -40,6 +40,9 @@ class MenuApplet : public SystemApplet, public concurrency::OSThread
 
     void show(Tile *t); // Open the menu, onto a user tile
     void setStartPage(MenuPage page);
+#if MESHTASTIC_CHANNEL_NOTIFY
+    void openChannelNotify(uint8_t channel); // Open the menu on one channel's notification settings
+#endif
 
   protected:
     Drivers::LatchingBacklight *backlight = nullptr; // Convenient access to the backlight singleton
@@ -58,6 +61,12 @@ class MenuApplet : public SystemApplet, public concurrency::OSThread
     void populateBuzzerModePage();     // Create menu items for config.device.buzzer_mode
     void populateRemoveWaypointPage(); // Create menu items: one per waypoint in the active WaypointListApplet
     void populateGeofenceWaypointPage();
+#if MESHTASTIC_CHANNEL_NOTIFY
+    void populateChannelNotifyPage();
+    void populateChannelNotifySoundPage();
+    void populateChannelNotifyListPage(bool files);  // Built-in tunes, or SD card files
+    void executeChannelNotify(const MenuItem &item); // Apply a per-channel notification action
+#endif
 
     void drawInputField(uint16_t left, uint16_t top, uint16_t width, uint16_t height,
                         const std::string &text); // Draw input field for free text
@@ -95,6 +104,18 @@ class MenuApplet : public SystemApplet, public concurrency::OSThread
     bool displayTimeoutSelected[DISPLAY_TIMEOUT_COUNT] = {};
     static constexpr uint8_t BUZZER_MODE_COUNT = 5;
     bool buzzerModeSelected[BUZZER_MODE_COUNT] = {};
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+    static constexpr uint8_t NOTIFY_LIST_ROWS = 6; // Tunes or files per page; keeps a whole page on screen
+    bool pendingChannelNotify = false;             // Open straight onto CHANNEL_NOTIFY once the menu is foreground
+    bool notifyFromList = false;                   // Opened from the Channels applet rather than Node Config
+    bool channelNotifyMuted = false;
+    bool notifyAudioScanFailed = false;
+    bool notifyChecked[NOTIFY_LIST_ROWS] = {};
+    uint8_t notifyListPage = 0;
+    std::string notifyStatus;                 // Shown on the notification page after a test that played nothing
+    std::vector<std::string> notifyFileNames; // Audio files found on the SD card, in list order
+#endif
 
     // Data for selecting and sending canned messages via the menu
     // Placed into a sub-class for organization only

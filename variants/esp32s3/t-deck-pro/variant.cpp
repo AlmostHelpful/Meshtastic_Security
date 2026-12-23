@@ -86,6 +86,86 @@ void tDeckProToggleBacklights()
 }
 #endif
 
+#if defined(MESHTASTIC_CHANNEL_NOTIFY) && MESHTASTIC_CHANNEL_NOTIFY
+constexpr uint32_t MOTOR_PWM_HZ = 5000;
+constexpr uint8_t MOTOR_PWM_BITS = 8;
+constexpr uint32_t MOTOR_PWM_MAX = (1u << MOTOR_PWM_BITS) - 1;
+constexpr uint32_t MOTOR_KICK_MS = 20; // a coin motor stalls at a low duty unless it is spun up at full power first
+
+static bool channelVibration = false;
+static bool motorPwmAttached = false;
+static uint32_t motorPwmDuty = 0;
+
+static bool channelVibrationActive()
+{
+    return channelVibration;
+}
+
+static void writeMotorPwm(uint32_t duty)
+{
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    ledcWrite(PIN_VIBRATION, duty);
+#else
+    (void)duty;
+#endif
+}
+
+static void releaseMotorPwm()
+{
+    if (!motorPwmAttached)
+        return;
+    motorPwmAttached = false;
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    ledcDetach(PIN_VIBRATION);
+#endif
+    // Detaching leaves the pin to the GPIO matrix; make sure the motor is off and the pin is a plain output again
+    pinMode(PIN_VIBRATION, OUTPUT);
+    digitalWrite(PIN_VIBRATION, LOW);
+}
+
+void tDeckProChannelVibrationBegin(int percent)
+{
+    channelVibration = true;
+    if (tDeckProIsV11())
+        return;
+    if (percent <= 0 || percent >= 100) {
+        releaseMotorPwm();
+        return;
+    }
+    motorPwmDuty = (percent * MOTOR_PWM_MAX + 50) / 100;
+    if (!motorPwmAttached) {
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+        motorPwmAttached = ledcAttach(PIN_VIBRATION, MOTOR_PWM_HZ, MOTOR_PWM_BITS);
+#endif
+        if (!motorPwmAttached)
+            LOG_WARN("Motor PWM unavailable, vibrating at full strength");
+    }
+}
+
+void tDeckProChannelVibrationEnd()
+{
+    channelVibration = false;
+    releaseMotorPwm();
+}
+
+#ifdef MESHTASTIC_INCLUDE_INKHUD
+void tDeckProChannelBlink(bool on)
+{
+    digitalWrite(KB_BL_PIN, on);
+}
+
+void tDeckProChannelBlinkEnd()
+{
+    tDeckProUpdateBacklights();
+}
+#endif
+#else
+static bool channelVibrationActive()
+{
+    return false;
+}
+#endif
+
 void tDeckProSetVibration(int pin, bool on)
 {
     if (touchFeedbackTimer)
@@ -93,8 +173,8 @@ void tDeckProSetVibration(int pin, bool on)
     if (tDeckProIsV11()) {
         if (hapticReady) {
             // The nag cycle runs with vibration alerts off too; only start the haptic when one is on
-            if (on &&
-                (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra)) {
+            if (on && (channelVibrationActive() || moduleConfig.external_notification.alert_message_vibra ||
+                       moduleConfig.external_notification.alert_bell_vibra)) {
                 haptic.setWaveform(0, 16);
                 haptic.go();
             } else if (!on)
@@ -103,6 +183,16 @@ void tDeckProSetVibration(int pin, bool on)
         if (pin == PIN_VIBRATION)
             return;
     }
+#if defined(MESHTASTIC_CHANNEL_NOTIFY) && MESHTASTIC_CHANNEL_NOTIFY
+    if (pin == PIN_VIBRATION && motorPwmAttached) {
+        if (on) {
+            writeMotorPwm(MOTOR_PWM_MAX);
+            delay(MOTOR_KICK_MS);
+        }
+        writeMotorPwm(on ? motorPwmDuty : 0);
+        return;
+    }
+#endif
     if (pin)
         digitalWrite(pin, on);
 }

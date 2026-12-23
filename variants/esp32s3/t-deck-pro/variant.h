@@ -7,6 +7,23 @@ void tDeckProUpdateBacklights(bool sleeping = false);
 void tDeckProToggleBacklights();
 #endif
 
+// Per-channel notification outputs (src/modules/ChannelNotify.h). Only V1.0's plain motor can run below full power.
+#if defined(MESHTASTIC_CHANNEL_NOTIFY) && MESHTASTIC_CHANNEL_NOTIFY
+void tDeckProChannelVibrationBegin(int percent);
+void tDeckProChannelVibrationEnd();
+#define CHANNEL_NOTIFY_HAS_VIBRATION 1
+#define CHANNEL_NOTIFY_HAS_VIB_STRENGTH() (!tDeckProIsV11())
+#define CHANNEL_NOTIFY_VIBRA_BEGIN(percent) tDeckProChannelVibrationBegin(percent)
+#define CHANNEL_NOTIFY_VIBRA_END() tDeckProChannelVibrationEnd()
+#ifdef MESHTASTIC_INCLUDE_INKHUD
+void tDeckProChannelBlink(bool on);
+void tDeckProChannelBlinkEnd();
+#define CHANNEL_NOTIFY_HAS_BLINK 1
+#define CHANNEL_NOTIFY_BLINK(on) tDeckProChannelBlink(on)
+#define CHANNEL_NOTIFY_BLINK_END() tDeckProChannelBlinkEnd()
+#endif
+#endif
+
 // Display (E-Ink)
 #define PIN_EINK_CS 34
 #define PIN_EINK_BUSY 37

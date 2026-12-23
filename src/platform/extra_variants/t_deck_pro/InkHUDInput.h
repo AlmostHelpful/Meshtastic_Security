@@ -134,6 +134,9 @@ class TDeckProInkHUDInput : public Observer<const InputEvent *>
     int beforeLightSleep(void *)
     {
         tDeckProUpdateBacklights(true);
+#if MESHTASTIC_CHANNEL_NOTIFY
+        tDeckProChannelVibrationEnd();
+#endif
         detachInterrupt(CST328_PIN_INT);
         return 0;
     }
@@ -148,6 +151,9 @@ class TDeckProInkHUDInput : public Observer<const InputEvent *>
     int beforeSleep(void *)
     {
         tDeckProUpdateBacklights(true);
+#if MESHTASTIC_CHANNEL_NOTIFY
+        tDeckProChannelVibrationEnd();
+#endif
         digitalWrite(PIN_VIBRATION, LOW);
         return 0;
     }

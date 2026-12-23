@@ -119,6 +119,17 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 #endif
 
+// Per-channel notification profiles (sound, volume, repeat, vibration, keyboard blink) layered on the
+// ExternalNotificationModule. Off by default; enable per-build with -D MESHTASTIC_CHANNEL_NOTIFY=1.
+// Unit-test builds opt in so test_channel_notify covers the profile logic.
+#ifndef MESHTASTIC_CHANNEL_NOTIFY
+#ifdef PIO_UNIT_TESTING
+#define MESHTASTIC_CHANNEL_NOTIFY 1
+#else
+#define MESHTASTIC_CHANNEL_NOTIFY 0
+#endif
+#endif
+
 /// Convert a preprocessor name into a quoted string
 #define xstr(s) ystr(s)
 #define ystr(s) #s

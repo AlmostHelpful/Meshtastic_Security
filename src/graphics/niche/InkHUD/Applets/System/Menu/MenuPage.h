@@ -54,6 +54,12 @@ enum MenuPage : uint8_t {
     AUTOSHOW,
     RECENTS, // Select length of "recentlyActiveSeconds"
     REGION,
+#if MESHTASTIC_CHANNEL_NOTIFY
+    CHANNEL_NOTIFY,       // Per-channel notification settings
+    CHANNEL_NOTIFY_SOUND, // Sound source: default, silent, tune or SD file
+    CHANNEL_NOTIFY_TUNE,  // Built-in tune list
+    CHANNEL_NOTIFY_FILE,  // SD card audio file list
+#endif
     EXIT, // Dismiss the menu applet
 };
 

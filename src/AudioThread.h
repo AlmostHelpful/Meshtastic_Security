@@ -8,12 +8,22 @@
 #include "mesh/Throttle.h"
 #include "sleep.h"
 #include <memory>
+#if MESHTASTIC_CHANNEL_NOTIFY
+#include "modules/ChannelNotify.h"
+#endif
 
 #ifdef HAS_I2S
 #include <AudioFileSourcePROGMEM.h>
 #include <AudioGeneratorRTTTL.h>
 #include <AudioOutputI2S.h>
 #include <ESP8266SAM.h>
+#if MESHTASTIC_CHANNEL_NOTIFY && CHANNEL_NOTIFY_SD_FILES
+#define AUDIO_THREAD_FILES 1
+#include <AudioFileSource.h>
+#include <AudioGenerator.h>
+#else
+#define AUDIO_THREAD_FILES 0
+#endif
 
 // A board with an I2S amplifier opts in by defining AUDIO_AMP_ENABLE(on) in its variant.h to power the
 // amp on/off around playback (e.g. an enable pin on an I/O expander). The includes below expose the
@@ -33,6 +43,13 @@ extern PCA95X5_CLS io;
 #define AUDIO_OUTPUT_GAIN 0.2f
 #endif
 
+#if AUDIO_THREAD_FILES
+// Recordings sit near full scale, unlike the RTTTL square wave AUDIO_OUTPUT_GAIN is tuned for, so they start at unity.
+#ifndef AUDIO_FILE_GAIN
+#define AUDIO_FILE_GAIN 1.0f
+#endif
+#endif
+
 class AudioThread : public concurrency::OSThread
 {
   public:
@@ -40,6 +57,9 @@ class AudioThread : public concurrency::OSThread
 
     void beginRttl(const void *data, uint32_t len)
     {
+#if AUDIO_THREAD_FILES
+        stopFile();
+#endif
         ampEnable(true);
         setCPUFast(true);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
@@ -51,12 +71,27 @@ class AudioThread : public concurrency::OSThread
             playLeadIn();
     }
 
+#if AUDIO_THREAD_FILES
+    // Plays a .wav or .mp3 from the SD card (AudioFiles.cpp). Leaves nothing running and returns false if it can't be
+    // opened or decoded.
+    bool beginFile(const char *path);
+#endif
+
     // Also handles actually playing the RTTTL, needs to be called in loop
     bool isPlaying()
     {
         if (i2sRtttl != nullptr) {
             return i2sRtttl->isRunning() && i2sRtttl->loop();
         }
+#if AUDIO_THREAD_FILES
+        if (fileGenerator != nullptr) {
+            if (fileGenerator->isRunning() && fileGenerator->loop()) {
+                return true;
+            }
+            stopFile(); // the MP3 decoder doesn't release anything on its own at the end of the file
+            return false;
+        }
+#endif
         return false;
     }
 
@@ -68,13 +103,31 @@ class AudioThread : public concurrency::OSThread
         }
 
         rtttlFile = nullptr;
+#if AUDIO_THREAD_FILES
+        stopFile();
+#endif
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+        setGain(AUDIO_OUTPUT_GAIN);
+#endif
         setCPUFast(false);
         ampEnable(false);
     }
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+    // A channel's volume applies to its own sound; stop() puts the stock gain back for everything else.
+    void setGain(float gain)
+    {
+        if (audioOut != nullptr)
+            audioOut->SetGain(gain);
+    }
+#endif
+
     void readAloud(const char *text)
     {
+#if AUDIO_THREAD_FILES
+        stopFile();
+#endif
         if (i2sRtttl != nullptr) {
             i2sRtttl->stop();
             i2sRtttl = nullptr;
@@ -135,15 +188,35 @@ class AudioThread : public concurrency::OSThread
 
     void initOutput()
     {
+#if AUDIO_THREAD_FILES
+        // The main loop feeds files, so give it twice the stock buffering between its turns.
+        audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S, 16));
+#else
         audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S));
+#endif
         audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
         audioOut->SetGain(AUDIO_OUTPUT_GAIN);
     };
+
+#if AUDIO_THREAD_FILES
+    void stopFile()
+    {
+        if (fileGenerator != nullptr) {
+            fileGenerator->stop();
+            fileGenerator = nullptr;
+        }
+        fileSource = nullptr;
+    }
+#endif
 
     std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl = nullptr;
     std::unique_ptr<AudioOutputI2S> audioOut = nullptr;
 
     std::unique_ptr<AudioFileSourcePROGMEM> rtttlFile = nullptr;
+#if AUDIO_THREAD_FILES
+    std::unique_ptr<AudioGenerator> fileGenerator = nullptr;
+    std::unique_ptr<AudioFileSource> fileSource = nullptr;
+#endif
 };
 
 #endif

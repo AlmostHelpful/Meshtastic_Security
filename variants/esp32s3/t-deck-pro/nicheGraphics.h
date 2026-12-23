@@ -19,6 +19,12 @@
 #include "graphics/niche/InkHUD/Applets/User/ThreadedMessage/ThreadedMessageApplet.h"
 #include "graphics/niche/InkHUD/Applets/User/Waypoints/WaypointListApplet.h"
 
+#ifdef INKHUD_NAV_BAR
+#include "graphics/niche/InkHUD/Applets/User/Channels/ChannelsApplet.h"
+#include "graphics/niche/InkHUD/Applets/User/Chats/ChatsApplet.h"
+#include "graphics/niche/InkHUD/Applets/User/Home/HomeApplet.h"
+#endif
+
 void setupNicheGraphics()
 {
     using namespace NicheGraphics;
@@ -63,6 +69,17 @@ void setupNicheGraphics()
                       0); // Activated, not autoshown, default on tile 0
     inkhud->addApplet("Favorites Map", new InkHUD::FavoritesMapApplet, false,
                       false); // Not Active, not autoshown
+
+#ifdef INKHUD_NAV_BAR
+    // The navigation bar replaces the applet list: only its own screens start active, the menu can switch the rest on
+    for (uint8_t i = 0; i < inkhud->userApplets.size(); i++) {
+        settings.userApplets.active[i] = false;
+        settings.userApplets.autoshow[i] = false;
+    }
+    inkhud->addApplet("Channels", new InkHUD::ChannelsApplet, true, false);
+    inkhud->addApplet("Chats", new InkHUD::ChatsApplet, true, true);
+    inkhud->addApplet("Home", new InkHUD::HomeApplet, true, false, 0); // Start on Home
+#endif
 
     inkhud->begin();
     settings.optionalMenuItems.backlight = false;

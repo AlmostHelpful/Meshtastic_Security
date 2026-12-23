@@ -9,6 +9,7 @@
 #include "./Applets/System/Keyboard/KeyboardApplet.h"
 #include "./Applets/System/Logo/LogoApplet.h"
 #include "./Applets/System/Menu/MenuApplet.h"
+#include "./Applets/System/NavBar/NavBarApplet.h"
 #include "./Applets/System/Notification/NotificationApplet.h"
 #include "./Applets/System/Notification/TouchStatusApplet.h"
 #include "./Applets/System/Pairing/PairingApplet.h"
@@ -73,6 +74,14 @@ void InkHUD::WindowManager::addApplet(const char *name, Applet *a, bool defaultA
 void InkHUD::WindowManager::begin()
 {
     assert(inkhud);
+
+#ifdef INKHUD_NAV_BAR
+    // The bar switches between these applets, so they stay active whatever the saved settings say
+    for (uint8_t i = 0; i < inkhud->userApplets.size(); i++) {
+        if (NavBarApplet::isTabApplet(inkhud->userApplets.at(i)->name))
+            settings->userApplets.active[i] = true;
+    }
+#endif
 
     createSystemApplets();
     placeSystemTiles();
@@ -610,6 +619,10 @@ void InkHUD::WindowManager::createSystemApplets()
     if (inkhud->hasTouchEnabledProvider())
         addSystemApplet("TouchStatus", new TouchStatusApplet, new Tile);
 
+#ifdef INKHUD_NAV_BAR
+    addSystemApplet("NavBar", new NavBarApplet, new Tile);
+#endif
+
     // Special handling only, via Rendering::renderPlaceholders
     addSystemApplet("Placeholder", new PlaceholderApplet, nullptr);
 
@@ -650,14 +663,24 @@ void InkHUD::WindowManager::placeSystemTiles()
 
     if (inkhud->hasTouchEnabledProvider()) {
         const uint16_t touchStatusH = Applet::fontSmall.lineHeight() + 4;
+#ifdef INKHUD_NAV_BAR
+        const uint16_t touchStatusTop = inkhud->height() - NavBarApplet::BAR_HEIGHT - touchStatusH;
+        inkhud->getSystemApplet("TouchStatus")->getTile()->setRegion(0, touchStatusTop, inkhud->width(), touchStatusH);
+#else
         inkhud->getSystemApplet("TouchStatus")
             ->getTile()
             ->setRegion(0, inkhud->height() - touchStatusH, inkhud->width(), touchStatusH);
+#endif
         if (inkhud->isTouchEnabled())
             inkhud->getSystemApplet("TouchStatus")->sendToBackground();
         else
             inkhud->getSystemApplet("TouchStatus")->bringToForeground();
     }
+
+#ifdef INKHUD_NAV_BAR
+    inkhud->getSystemApplet("NavBar")->getTile()->setRegion(0, inkhud->height() - NavBarApplet::BAR_HEIGHT, inkhud->width(),
+                                                            NavBarApplet::BAR_HEIGHT);
+#endif
 
     // Note: the tiles of placeholder and menu applets are manipulated specially
     // - menuApplet borrows user tiles

@@ -28,6 +28,10 @@
 #include "mesh/generated/meshtastic/rtttl.pb.h"
 #include <Arduino.h>
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+#include "UptimeClock.h"
+#endif
+
 #if HAS_LIBNOTIFY
 #include "meshUtils.h"
 #include <libnotify/notify.h>
@@ -81,6 +85,121 @@ bool externalCurrentState[3] = {};
 
 uint32_t externalTurnedOn[3] = {};
 
+#if MESHTASTIC_CHANNEL_NOTIFY && !MESHTASTIC_EXCLUDE_RTTTL
+#define ACTIVE_RINGTONE() activeRingtone()
+#else
+#define ACTIVE_RINGTONE() rtttlConfig.ringtone
+#endif
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+static ChannelNotify::AlertInputs alertInputs(bool containsBell, bool isDmToUs, bool isMuted, bool directOnly, bool canBuzz,
+                                              bool alreadyAlerting)
+{
+    const auto &cfg = moduleConfig.external_notification;
+    ChannelNotify::AlertInputs in = {};
+    in.containsBell = containsBell;
+    in.isDmToUs = isDmToUs;
+    in.isMuted = isMuted;
+    in.buzzerDirectOnly = directOnly;
+    in.canBuzz = canBuzz;
+    in.buzzerAlreadyAlerting = alreadyAlerting;
+    in.alertBell = cfg.alert_bell;
+    in.alertMessage = cfg.alert_message;
+    in.alertBellVibra = cfg.alert_bell_vibra;
+    in.alertMessageVibra = cfg.alert_message_vibra;
+    in.alertBellBuzzer = cfg.alert_bell_buzzer;
+    in.alertMessageBuzzer = cfg.alert_message_buzzer;
+    return in;
+}
+
+// The newest alert that starts an output owns the outputs; whatever the previous one left running stops first.
+void ExternalNotificationModule::takeOver(const ChannelNotify::Profile &profile)
+{
+    stopChannelOutputs();
+    activeProfile = profile;
+}
+
+void ExternalNotificationModule::stopChannelOutputs()
+{
+    const bool vibWasActive = vibPlayer.active();
+    const bool blinkWasActive = blinkPlayer.active();
+    vibPlayer.stop();
+    blinkPlayer.stop();
+    if (getExternal(1)) {
+        setExternalState(1, false);
+    }
+    if (vibWasActive) {
+        CHANNEL_NOTIFY_VIBRA_END();
+    }
+    if (blinkWasActive) {
+        CHANNEL_NOTIFY_BLINK_END();
+    }
+}
+
+void ExternalNotificationModule::serviceChannelOutputs()
+{
+    const uint32_t now = Time::getMillis();
+    const bool mayRepeat =
+        isNagging && !Throttle::deadlinePassed(nagCycleCutoff) && activeProfile.repeat != ChannelNotify::REPEAT_ONCE;
+    if (vibPlayer.active()) {
+        if (vibPlayer.update(now, mayRepeat)) {
+            setExternalState(1, vibPlayer.outputOn());
+        }
+        if (!vibPlayer.active()) {
+            CHANNEL_NOTIFY_VIBRA_END();
+        }
+    }
+    if (blinkPlayer.active()) {
+        if (blinkPlayer.update(now, mayRepeat)) {
+            CHANNEL_NOTIFY_BLINK(blinkPlayer.outputOn());
+        }
+        if (!blinkPlayer.active()) {
+            CHANNEL_NOTIFY_BLINK_END();
+        }
+    }
+}
+
+void ExternalNotificationModule::triggerBlinkOutput()
+{
+    blinkPlayer.start(ChannelNotify::blinkPatternSteps(activeProfile.blinkPattern), Time::getMillis());
+    CHANNEL_NOTIFY_BLINK(blinkPlayer.outputOn());
+}
+
+#if !MESHTASTIC_EXCLUDE_RTTTL
+const char *ExternalNotificationModule::activeRingtone() const
+{
+    if (activeProfile.soundKind == ChannelNotify::SOUND_TUNE) {
+        return ChannelNotify::tune(activeProfile.tune).rtttl;
+    }
+    return rtttlConfig.ringtone;
+}
+
+#if defined(HAS_I2S)
+void ExternalNotificationModule::startI2sSound()
+{
+    if (activeProfile.soundKind == ChannelNotify::SOUND_SILENT ||
+        ChannelNotify::audioBackend() == ChannelNotify::AUDIO_BACKEND_OFF) {
+        return;
+    }
+#if CHANNEL_NOTIFY_SD_FILES
+    char path[ChannelNotify::FILE_NAME_LEN + 16];
+    if (activeProfile.soundKind == ChannelNotify::SOUND_FILE &&
+        ChannelNotify::audioPath(activeProfile.file, path, sizeof(path))) {
+        audioThread->setGain(ChannelNotify::volumeGain(activeProfile.volume, AUDIO_FILE_GAIN));
+        if (audioThread->beginFile(path)) {
+            return;
+        }
+        LOG_WARN("Notification sound %s did not open, using the ringtone", path);
+    }
+#endif
+    audioThread->setGain(ChannelNotify::volumeGain(activeProfile.volume, AUDIO_OUTPUT_GAIN));
+    const char *ringtone = activeRingtone();
+    audioThread->beginRttl(ringtone, strlen(ringtone));
+}
+#endif
+#endif
+#endif
+
 int32_t ExternalNotificationModule::runOnce()
 {
     if (!moduleConfig.external_notification.enabled) {
@@ -99,6 +218,17 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52)
         isRtttlPlaying = isRtttlPlaying || nrf52RtttlPlayer.isPlaying();
+#endif
+#if MESHTASTIC_CHANNEL_NOTIFY
+        serviceChannelOutputs();
+        isRtttlPlaying = isRtttlPlaying || vibPlayer.active() || blinkPlayer.active();
+        [[maybe_unused]] const bool stockSound = activeProfile.soundKind != ChannelNotify::SOUND_SILENT;
+        [[maybe_unused]] const bool stockVibra = activeProfile.vibPattern == ChannelNotify::VIB_DEFAULT;
+        [[maybe_unused]] const bool replaySound = stockSound && activeProfile.repeat != ChannelNotify::REPEAT_ONCE;
+#else
+        [[maybe_unused]] constexpr bool stockSound = true;
+        [[maybe_unused]] constexpr bool stockVibra = true;
+        [[maybe_unused]] constexpr bool replaySound = true;
 #endif
         // isNagging is the armed flag; nagCycleCutoff is only a deadline while it is set, so
         // short-circuit before the comparison. `millis() + durationMs` can land on any value.
@@ -119,13 +249,13 @@ int32_t ExternalNotificationModule::runOnce()
                 setExternalState(0, !getExternal(0));
             }
             // A buzzer or generic alert also arms the nag; only pulse the motor when vibration alerts are on
-            const bool vibraEnabled =
-                moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra;
+            const bool vibraEnabled = stockVibra && (moduleConfig.external_notification.alert_message_vibra ||
+                                                     moduleConfig.external_notification.alert_bell_vibra);
             if (vibraEnabled && Throttle::hasElapsed(externalTurnedOn[1], delay)) {
                 setExternalState(1, !getExternal(1));
             }
             // Only toggle buzzer output if not using PWM mode (to avoid conflict with RTTTL)
-            if (!moduleConfig.external_notification.use_pwm && Throttle::hasElapsed(externalTurnedOn[2], delay)) {
+            if (!moduleConfig.external_notification.use_pwm && stockSound && Throttle::hasElapsed(externalTurnedOn[2], delay)) {
                 LOG_DEBUG("EXTERNAL 2 %d compared to %d", externalTurnedOn[2] + moduleConfig.external_notification.output_ms,
                           millis());
                 setExternalState(2, !getExternal(2));
@@ -156,7 +286,8 @@ int32_t ExternalNotificationModule::runOnce()
 
 #ifdef HAS_DRV2605
             // Only trigger DRV2605 if vibration alerts are enabled
-            if (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra) {
+            if (stockVibra &&
+                (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra)) {
                 drv.go();
             }
 #endif
@@ -167,8 +298,12 @@ int32_t ExternalNotificationModule::runOnce()
         if (moduleConfig.external_notification.use_i2s_as_buzzer) {
             if (audioThread->isPlaying()) {
                 // Continue playing
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (replaySound && isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+#if MESHTASTIC_CHANNEL_NOTIFY
+                startI2sSound();
+#else
                 audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+#endif
             }
             // we need fast updates to play the RTTTL
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
@@ -179,8 +314,8 @@ int32_t ExternalNotificationModule::runOnce()
         if (canBuzz() && buzzerShouldAlert) {
             if (nrf52RtttlPlayer.isPlaying()) {
                 nrf52RtttlPlayer.play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
-                nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
+            } else if (replaySound && isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+                nrf52RtttlPlayer.begin(ACTIVE_RINGTONE());
             }
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
         }
@@ -190,12 +325,22 @@ int32_t ExternalNotificationModule::runOnce()
         if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() && buzzerShouldAlert) {
             if (rtttl::isPlaying()) {
                 rtttl::play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (replaySound && isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
                 // start the song again if we have time left
-                rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
+                rtttl::begin(config.device.buzzer_gpio, ACTIVE_RINGTONE());
             }
             // we need fast updates to play the RTTTL
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+        }
+#endif
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+        const uint32_t now = Time::getMillis();
+        const uint32_t vibNext = vibPlayer.msUntilNextStep(now);
+        const uint32_t blinkNext = blinkPlayer.msUntilNextStep(now);
+        const uint32_t nextStep = vibNext < blinkNext ? vibNext : blinkNext;
+        if (nextStep < delay) {
+            delay = nextStep ? nextStep : 1;
         }
 #endif
 
@@ -310,10 +455,21 @@ void ExternalNotificationModule::stopNow()
     rtttl::stop();
 #ifdef HAS_I2S
     LOG_INFO("Stop audioThread playback");
+#if MESHTASTIC_CHANNEL_NOTIFY
+    // Backend "Off" leaves the amplifier alone: on some boards its enable pin also powers another peripheral.
+    if (ChannelNotify::audioBackend() != ChannelNotify::AUDIO_BACKEND_OFF) {
+        audioThread->stop();
+    }
+#else
     audioThread->stop();
+#endif
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52)
     nrf52RtttlPlayer.stop();
+#endif
+#if MESHTASTIC_CHANNEL_NOTIFY
+    stopChannelOutputs();
+    activeProfile = {};
 #endif
     // Turn off all outputs
     LOG_INFO("Turning off setExternalStates");
@@ -392,6 +548,10 @@ ExternalNotificationModule::ExternalNotificationModule()
 
         LOG_INFO("Init External Notification Module");
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+        (void)ChannelNotify::get(0);
+#endif
+
         output = moduleConfig.external_notification.output ? moduleConfig.external_notification.output
                                                            : EXT_NOTIFICATION_MODULE_OUTPUT;
 
@@ -453,6 +613,23 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
             const bool buzzerModeIsDirectOnly =
                 (config.device.buzzer_mode == meshtastic_Config_DeviceConfig_BuzzerMode_DIRECT_MSG_ONLY);
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+            // Direct messages keep the global settings; a channel profile only shapes channel traffic.
+            const ChannelNotify::Profile profile =
+                isDmToUs ? ChannelNotify::Profile{}
+                         : ChannelNotify::get(ChannelNotify::slotForChannel(mp.channel, channels.getPrimaryIndex()));
+            const ChannelNotify::Decision decision = ChannelNotify::resolve(
+                alertInputs(containsBell, isDmToUs, is_muted, buzzerModeIsDirectOnly, canBuzz(), buzzerShouldAlert), profile);
+            if (decision.takesOver) {
+                takeOver(profile);
+            }
+            const bool genericShouldAlert = decision.generic;
+            const bool vibraShouldAlert = decision.vibra;
+            buzzerShouldAlert = decision.buzzerShouldAlert;
+            if (decision.arm) {
+                armNagCycle();
+            }
+#else
             // Each output evaluates its own alert condition independently:
             // alert_bell_* fires only when a bell character is present.
             // alert_message_* fires on any non-muted message.
@@ -477,6 +654,7 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
             if (genericShouldAlert || vibraShouldAlert || buzzerShouldAlert) {
                 armNagCycle();
             }
+#endif
 
             if (genericShouldAlert) {
                 LOG_INFO("externalNotificationModule - Generic alert");
@@ -491,6 +669,23 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
                 triggerVibraOutput();
             }
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+            if (buzzerShouldAlert) {
+                LOG_INFO("externalNotificationModule - Buzzer alert");
+                if (decision.buzzerFires) {
+                    triggerBuzzerOutput();
+                } else if (profile.soundKind == ChannelNotify::SOUND_SILENT) {
+                    LOG_INFO("Buzzer suppressed: silent channel");
+                } else {
+                    LOG_INFO("Buzzer suppressed: mode DIRECT_MSG_ONLY");
+                }
+            }
+
+            if (decision.blink) {
+                LOG_INFO("externalNotificationModule - Blink alert");
+                triggerBlinkOutput();
+            }
+#else
             if (buzzerShouldAlert) {
                 LOG_INFO("externalNotificationModule - Buzzer alert");
                 if (buzzerModeIsDirectOnly && !isDmToUs && !containsBell) {
@@ -500,6 +695,7 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
                     triggerBuzzerOutput();
                 }
             }
+#endif
 
             setIntervalFromNow(0); // run once so we know if we should do something
         }
@@ -512,13 +708,22 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
 
 void ExternalNotificationModule::triggerBuzzerOutput()
 {
+#if MESHTASTIC_CHANNEL_NOTIFY
+    if (activeProfile.soundKind == ChannelNotify::SOUND_SILENT) {
+        return;
+    }
+#endif
     if (moduleConfig.external_notification.use_i2s_as_buzzer) {
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
+#if MESHTASTIC_CHANNEL_NOTIFY
+        startI2sSound();
+#else
         audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+#endif
 #endif
     } else if (moduleConfig.external_notification.use_pwm) {
 #if !MESHTASTIC_EXCLUDE_RTTTL
-        rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
+        rtttl::begin(config.device.buzzer_gpio, ACTIVE_RINGTONE());
 #endif
     } else {
         setExternalState(2, true);
@@ -527,6 +732,14 @@ void ExternalNotificationModule::triggerBuzzerOutput()
 
 void ExternalNotificationModule::triggerVibraOutput()
 {
+#if MESHTASTIC_CHANNEL_NOTIFY
+    if (activeProfile.vibPattern != ChannelNotify::VIB_DEFAULT) {
+        CHANNEL_NOTIFY_VIBRA_BEGIN(ChannelNotify::vibStrengthPercent(activeProfile.vibStrength));
+        vibPlayer.start(ChannelNotify::vibPatternSteps(activeProfile.vibPattern), Time::getMillis());
+        setExternalState(1, vibPlayer.outputOn());
+        return;
+    }
+#endif
 #ifdef HAS_DRV2605
     drv.setWaveform(0, 16);
     drv.setWaveform(1, 0);
@@ -546,7 +759,15 @@ void ExternalNotificationModule::armNagCycle()
     const uint32_t durationMs = moduleConfig.external_notification.nag_timeout
                                     ? moduleConfig.external_notification.nag_timeout * 1000UL
                                     : moduleConfig.external_notification.output_ms;
+#if MESHTASTIC_CHANNEL_NOTIFY
+    // A channel repeat step replaces the global nag window; "Once" still lets the stock outputs pulse once.
+    const uint32_t repeatMs = ChannelNotify::repeatWindowMs(activeProfile.repeat);
+    const uint32_t pulseMs = moduleConfig.external_notification.output_ms ? moduleConfig.external_notification.output_ms
+                                                                          : EXT_NOTIFICATION_MODULE_OUTPUT_MS;
+    nagCycleCutoff = millis() + (repeatMs ? (repeatMs > pulseMs ? repeatMs : pulseMs) : durationMs);
+#else
     nagCycleCutoff = millis() + durationMs;
+#endif
     LOG_INFO("Toggling nagCycleCutoff to %lu", nagCycleCutoff);
     isNagging = true;
 }
@@ -567,6 +788,9 @@ void ExternalNotificationModule::startNotification()
     if (!generic && !vibra && !buzzer)
         return;
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+    takeOver(ChannelNotify::Profile{});
+#endif
     buzzerShouldAlert |= buzzer;
 
     armNagCycle();
@@ -586,6 +810,44 @@ void ExternalNotificationModule::startNotification()
 
     setIntervalFromNow(0); // run once so the nag/stop lifecycle in runOnce() takes over
 }
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+bool ExternalNotificationModule::previewProfile(const ChannelNotify::Profile &profile)
+{
+    if (!moduleConfig.external_notification.enabled) {
+        return false;
+    }
+    stopNow();
+
+    ChannelNotify::Profile once = profile;
+    once.repeat = ChannelNotify::REPEAT_ONCE;
+    const bool directOnly = config.device.buzzer_mode == meshtastic_Config_DeviceConfig_BuzzerMode_DIRECT_MSG_ONLY;
+    const ChannelNotify::Decision decision =
+        ChannelNotify::resolve(alertInputs(false, false, false, directOnly, canBuzz(), false), once);
+    if (!decision.arm) {
+        return false;
+    }
+
+    activeProfile = once;
+    buzzerShouldAlert = decision.buzzerShouldAlert;
+    armNagCycle();
+    if (decision.generic) {
+        setExternalState(0, true);
+    }
+    if (decision.vibra) {
+        triggerVibraOutput();
+    }
+    if (decision.buzzerFires) {
+        triggerBuzzerOutput();
+    }
+    if (decision.blink) {
+        triggerBlinkOutput();
+    }
+    setIntervalFromNow(0);
+    return true;
+}
+#endif
+
 /**
  * @brief An admin message arrived to AdminModule. We are asked whether we want to handle that.
  *

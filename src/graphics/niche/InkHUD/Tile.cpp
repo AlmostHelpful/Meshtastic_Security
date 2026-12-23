@@ -4,6 +4,10 @@
 
 #include "concurrency/Periodic.h"
 
+#ifdef INKHUD_NAV_BAR
+#include "./Applets/System/NavBar/NavBarApplet.h"
+#endif
+
 using namespace NicheGraphics;
 
 // Static members of Tile class (for linking)
@@ -59,6 +63,10 @@ void InkHUD::Tile::setRegion(uint8_t userTileCount, uint8_t tileIndex)
     uint16_t displayHeight = inkhud->height();
 
     bool landscape = displayWidth > displayHeight;
+
+#ifdef INKHUD_NAV_BAR
+    displayHeight -= NavBarApplet::BAR_HEIGHT; // The navigation bar owns the bottom of the display
+#endif
 
     // Check for any stray tiles
     if (tileIndex > (userTileCount - 1)) {

@@ -63,6 +63,13 @@
 #define KB_SLAVE_ADDRESS TDECK_KB_ADDR // 0x55
 #define KB_BL_PIN 46                   // not used for now
 
+#if defined(MESHTASTIC_CHANNEL_NOTIFY) && MESHTASTIC_CHANNEL_NOTIFY && defined(CHANNEL_NOTIFY_DEVICE_UI_PANEL)
+void channelNotifyTdeckBlink(bool on);
+#define CHANNEL_NOTIFY_HAS_BLINK 1
+#define CHANNEL_NOTIFY_BLINK(on) channelNotifyTdeckBlink(on)
+#define CHANNEL_NOTIFY_BLINK_END() channelNotifyTdeckBlink(true)
+#endif
+
 // trackball
 #define HAS_TRACKBALL 1
 #define TB_UP 3

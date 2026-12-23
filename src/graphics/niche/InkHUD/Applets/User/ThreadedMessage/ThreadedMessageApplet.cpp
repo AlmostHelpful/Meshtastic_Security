@@ -9,6 +9,10 @@
 
 using namespace NicheGraphics;
 
+#ifdef INKHUD_NAV_BAR
+uint8_t InkHUD::ThreadedMessageApplet::claims[MAX_NUM_CHANNELS] = {};
+#endif
+
 InkHUD::ThreadedMessageApplet::ThreadedMessageApplet(uint8_t channelIndex)
     : SinglePortModule("ThreadedMessageApplet", meshtastic_PortNum_TEXT_MESSAGE_APP), channelIndex(channelIndex)
 {
@@ -221,6 +225,13 @@ void InkHUD::ThreadedMessageApplet::onActivate()
     loadMessagesFromFlash();
     loopbackOk = true; // Allow us to handle messages generated on the node (canned messages)
     setInputsSubscribed(NAV_UP | NAV_DOWN, true);
+
+#ifdef INKHUD_NAV_BAR
+    if (!claimed && channelIndex < MAX_NUM_CHANNELS) {
+        claims[channelIndex]++;
+        claimed = true;
+    }
+#endif
 }
 
 // Code which runs when the applet stop running
@@ -229,6 +240,13 @@ void InkHUD::ThreadedMessageApplet::onDeactivate()
 {
     loopbackOk = false; // Slightly reduce our impact if the applet is disabled
     setInputsSubscribed(NAV_UP | NAV_DOWN, false);
+
+#ifdef INKHUD_NAV_BAR
+    if (claimed) {
+        claims[channelIndex]--;
+        claimed = false;
+    }
+#endif
 }
 
 // Handle new text messages

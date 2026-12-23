@@ -22,6 +22,7 @@ Suggest a max of two channel, to minimize fs usage?
 
 #include "MessageStore.h"
 #include "graphics/niche/InkHUD/Applet.h"
+#include "mesh/mesh-pb-constants.h"
 
 #include "modules/TextMessageModule.h"
 
@@ -47,6 +48,11 @@ class ThreadedMessageApplet : public Applet, public SinglePortModule
 
     bool approveNotification(Notification &n) override; // Which notifications to suppress
 
+#ifdef INKHUD_NAV_BAR
+    // True while an active thread applet stores the messages of this channel
+    static bool isChannelHandled(uint8_t channel) { return channel < MAX_NUM_CHANNELS && claims[channel] > 0; }
+#endif
+
   protected:
     void loadMessagesFromFlash();
 
@@ -57,6 +63,11 @@ class ThreadedMessageApplet : public Applet, public SinglePortModule
     void scrollBy(int delta);
 
     size_t scrollOffset = 0; // Newest messages of this channel skipped, to show older ones
+
+#ifdef INKHUD_NAV_BAR
+    static uint8_t claims[MAX_NUM_CHANNELS]; // Active applets per channel
+    bool claimed = false;
+#endif
 };
 
 } // namespace NicheGraphics::InkHUD

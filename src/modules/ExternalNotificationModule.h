@@ -4,6 +4,7 @@
 #include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "input/InputBroker.h"
+#include "modules/ChannelNotify.h"
 
 #ifdef HAS_RGB_LED
 #include "AmbientLightingThread.h"
@@ -94,6 +95,11 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     // Fire the configured message outputs for a non-message event such as a geofence crossing.
     void startNotification();
 
+#if MESHTASTIC_CHANNEL_NOTIFY
+    // Plays a channel's alert once, as if a message had just arrived on it. False when nothing would fire.
+    bool previewProfile(const ChannelNotify::Profile &profile);
+#endif
+
 #if !MESHTASTIC_EXCLUDE_RTTTL
     void handleGetRingtone(const meshtastic_MeshPacket &req, meshtastic_AdminMessage *response);
     void handleSetRingtone(const char *from_msg);
@@ -119,6 +125,24 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
 
     bool isSilenced = false;
     bool buzzerShouldAlert = false;
+
+#if MESHTASTIC_CHANNEL_NOTIFY
+    // Settings of the alert whose outputs are running; all zero means the global ones.
+    ChannelNotify::Profile activeProfile = {};
+    ChannelNotify::PatternPlayer vibPlayer;
+    ChannelNotify::PatternPlayer blinkPlayer;
+
+    void takeOver(const ChannelNotify::Profile &profile);
+    void stopChannelOutputs();
+    void serviceChannelOutputs();
+    void triggerBlinkOutput();
+#if !MESHTASTIC_EXCLUDE_RTTTL
+    const char *activeRingtone() const;
+#if defined(HAS_I2S)
+    void startI2sSound();
+#endif
+#endif
+#endif
 
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
                                                                  meshtastic_AdminMessage *request,

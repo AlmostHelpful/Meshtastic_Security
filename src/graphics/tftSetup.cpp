@@ -6,6 +6,7 @@
 #include "api/PacketAPI.h"
 #include "comms/PacketClient.h"
 #include "comms/PacketServer.h"
+#include "graphics/ChannelNotifyTFT.h"
 #include "graphics/DeviceScreen.h"
 #include "graphics/driver/DisplayDriverConfig.h"
 #if HAS_MUI_MIRROR
@@ -509,6 +510,9 @@ void tftSetup(void)
         DisplayMirror::setFrameObserver([](int16_t x, int16_t y, uint16_t w, uint16_t h, const uint16_t *px, uint16_t stride) {
             graphics::screenMirror.onMuiRect(x, y, w, h, px, stride);
         });
+#endif
+#if MESHTASTIC_CHANNEL_NOTIFY && defined(CHANNEL_NOTIFY_DEVICE_UI_PANEL)
+        channelNotifyTftInit();
 #endif
 #ifdef ARCH_ESP32
         if (!tftSleepObserver) {

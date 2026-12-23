@@ -5,6 +5,14 @@
 
 using namespace NicheGraphics;
 
+#ifdef INKHUD_NAV_BAR
+// The navigation bar layout keeps its own settings, so it starts from its own defaults
+// and leaves the settings of the standard layout untouched
+static const char *const SETTINGS_LABEL = "settings_nav";
+#else
+static const char *const SETTINGS_LABEL = "settings";
+#endif
+
 // Load settings and latestMessage data
 void InkHUD::Persistence::loadSettings()
 {
@@ -12,7 +20,7 @@ void InkHUD::Persistence::loadSettings()
     // Load the InkHUD settings from flash, and check version number
     // We should only consider the version number if the InkHUD flashdata component reports that we *did* actually load flash data
     Settings loadedSettings;
-    bool loadSucceeded = FlashData<Settings>::load(&loadedSettings, "settings");
+    bool loadSucceeded = FlashData<Settings>::load(&loadedSettings, SETTINGS_LABEL);
     if (loadSucceeded && loadedSettings.meta.version == SETTINGS_VERSION && loadedSettings.meta.version != 0)
         settings = loadedSettings; // Version matched, replace the defaults with the loaded values
     else
@@ -49,7 +57,7 @@ void InkHUD::Persistence::loadLatestMessage()
 // Save the InkHUD settings to flash
 void InkHUD::Persistence::saveSettings()
 {
-    FlashData<Settings>::save(&settings, "settings");
+    FlashData<Settings>::save(&settings, SETTINGS_LABEL);
 }
 
 // Persist all messages via the global messageStore.
